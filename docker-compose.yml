@@ -3,13 +3,23 @@
 # =========================================================================
 # Temporal Saga Orchestration Demo — Spring Boot edition
 # Order Saga: Inventory -> Payment -> Shipping, with automatic compensation
+#
+#   - api-gateway is secured by Keycloak (JWT bearer auth), with a
+#     Swagger UI "Authorize" button wired to Keycloak's token endpoint.
+#   - inventory/payment/shipping are Spring Boot + Vert.x, each backed by
+#     its own Postgres database, each running 50 Vert.x worker verticle
+#     instances sharing one HTTP port.
+#   - temporal-worker wraps every outbound call to those services in a
+#     circuit breaker; a tripped breaker fails the activity the same way
+#     a genuine downstream failure would, which drives the saga's
+#     compensate() path exactly like any other failure.
 # =========================================================================
 
 services:
   # ---------------------------------------------------------------------
   # Temporal server + dependencies
   # ---------------------------------------------------------------------
-  postgresql:
+  temporal-postgresql:
     image: postgres:14-alpine
     container_name: temporal-postgresql
     environment:
@@ -22,13 +32,13 @@ services:
   temporal:
     image: temporalio/auto-setup:1.24.2
     container_name: temporal
-    depends_on: [postgresql]
+    depends_on: [temporal-postgresql]
     environment:
       - DB=postgres12
       - DB_PORT=5432
       - POSTGRES_USER=temporal
       - POSTGRES_PWD=temporal
-      - POSTGRES_SEEDS=postgresql
+      - POSTGRES_SEEDS=temporal-postgresql
 #      - DYNAMIC_CONFIG_FILE_PATH=config/dynamicconfig/development-sql.yaml
     ports:
       - "7233:7233"
@@ -46,18 +56,59 @@ services:
     networks: [saga-net]
 
   # ---------------------------------------------------------------------
-  # Microservices (each is a saga "participant")
+  # Keycloak — secures api-gateway. Realm/client/demo-user are auto
+  # imported from ./keycloak/realm-export.json on first boot.
   # ---------------------------------------------------------------------
-  # NOTE: build context is the project ROOT for every service below, not
-  # the module's own directory. That's because each module's pom.xml has
-  # a <parent> pointing up at ../pom.xml (and ultimately the root
-  # temporal-saga-parent pom), so Maven needs the whole reactor's POMs
-  # available inside the Docker build context to resolve it.
+  keycloak:
+    image: quay.io/keycloak/keycloak:25.0
+    container_name: keycloak
+    command: ["start-dev", "--import-realm"]
+    environment:
+      - KEYCLOAK_ADMIN=admin
+      - KEYCLOAK_ADMIN_PASSWORD=admin
+    volumes:
+      - ./keycloak/realm-export.json:/opt/keycloak/data/import/realm-export.json:ro
+    ports:
+      - "8082:8080"   # published as 8081 so it doesn't clash with temporal-ui's 8080
+    networks: [saga-net]
+
+  # ---------------------------------------------------------------------
+  # Postgres for the saga-participant services. One server, one database
+  # per service (created by postgres-init/init-databases.sql on first boot).
+  # ---------------------------------------------------------------------
+  saga-postgres:
+    image: postgres:16-alpine
+    container_name: saga-postgres
+    environment:
+      POSTGRES_USER: saga
+      POSTGRES_PASSWORD: saga
+      # A default database Postgres itself needs to bootstrap into;
+      # inventory_db/payment_db/shipping_db are created by the init script.
+      POSTGRES_DB: saga
+    volumes:
+      - saga-postgres-data:/var/lib/postgresql/data
+      - ./postgres-init/init-databases.sql:/docker-entrypoint-initdb.d/init-databases.sql:ro
+    ports:
+      - "5433:5432"
+    networks: [saga-net]
+
+  # ---------------------------------------------------------------------
+  # Microservices (each is a saga "participant") — Spring Boot + Vert.x,
+  # 50 worker verticle instances each, Postgres-backed.
+  # ---------------------------------------------------------------------
 #  inventory-service:
 #    build:
 #      context: .
 #      dockerfile: services/inventory-service/Dockerfile
 #    container_name: inventory-service
+#    depends_on: [saga-postgres]
+#    environment:
+#      - DB_HOST=saga-postgres
+#      - DB_PORT=5432
+#      - DB_NAME=inventory_db
+#      - DB_USER=saga
+#      - DB_PASSWORD=saga
+#      - VERTICLE_INSTANCES=50
 #    ports:
 #      - "3002:3002"
 #    networks: [saga-net]
@@ -67,6 +118,14 @@ services:
 #      context: .
 #      dockerfile: services/payment-service/Dockerfile
 #    container_name: payment-service
+#    depends_on: [saga-postgres]
+#    environment:
+#      - DB_HOST=saga-postgres
+#      - DB_PORT=5432
+#      - DB_NAME=payment_db
+#      - DB_USER=saga
+#      - DB_PASSWORD=saga
+#      - VERTICLE_INSTANCES=50
 #    ports:
 #      - "3001:3001"
 #    networks: [saga-net]
@@ -76,13 +135,21 @@ services:
 #      context: .
 #      dockerfile: services/shipping-service/Dockerfile
 #    container_name: shipping-service
+#    depends_on: [saga-postgres]
+#    environment:
+#      - DB_HOST=saga-postgres
+#      - DB_PORT=5432
+#      - DB_NAME=shipping_db
+#      - DB_USER=saga
+#      - DB_PASSWORD=saga
+#      - VERTICLE_INSTANCES=50
 #    ports:
 #      - "3003:3003"
 #    networks: [saga-net]
 #
 #  # ---------------------------------------------------------------------
 #  # Temporal worker: runs the OrderSagaWorkflow + activities that call
-#  # into the microservices above. This is the "saga orchestrator".
+#  # into the microservices above, through a circuit breaker per service.
 #  # ---------------------------------------------------------------------
 #  temporal-worker:
 #    build:
@@ -102,7 +169,8 @@ services:
 #    networks: [saga-net]
 #
 #  # ---------------------------------------------------------------------
-#  # API gateway: public HTTP entrypoint that starts/queries workflows
+#  # API gateway: public HTTP entrypoint, secured by Keycloak, with
+#  # Swagger UI exposing the token endpoint for easy testing.
 #  # ---------------------------------------------------------------------
 #  api-gateway:
 #    build:
@@ -112,8 +180,14 @@ services:
 #    depends_on:
 #      - temporal
 #      - temporal-worker
+#      - keycloak
 #    environment:
 #      - TEMPORAL_ADDRESS=temporal:7233
+#      # Gateway container reaches Keycloak over the docker network...
+#      - KEYCLOAK_JWK_SET_URI=http://keycloak:8080/realms/saga-realm/protocol/openid-connect/certs
+#      # ...but Swagger UI runs in YOUR browser, which reaches Keycloak via
+#      # the published host port instead.
+#      - KEYCLOAK_PUBLIC_URL=http://localhost:8081
 #    ports:
 #      - "3000:3000"
 #    networks: [saga-net]
@@ -124,3 +198,4 @@ networks:
 
 volumes:
   temporal-postgres-data:
+  saga-postgres-data:

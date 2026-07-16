@@ -4,3 +4,16 @@ server:
 spring:
   application:
     name: shipping-service
+  main:
+    web-application-type: none
+
+verticle:
+  instances: ${VERTICLE_INSTANCES:50}
+
+db:
+  host: ${DB_HOST:localhost}
+  port: ${DB_PORT:5433}
+  name: ${DB_NAME:shipping_db}
+  user: ${DB_USER:saga}
+  password: ${DB_PASSWORD:saga}
+  pool-max-size: ${DB_POOL_MAX_SIZE:20}

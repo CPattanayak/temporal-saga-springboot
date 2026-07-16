@@ -13,16 +13,34 @@
 
   <artifactId>payment-service</artifactId>
   <name>payment-service</name>
-  <description>Saga participant: charges/refunds payment</description>
+  <description>
+    Saga participant: charges/refunds payment. Spring Boot bootstraps the
+    process and binds configuration; HTTP + database I/O is handled
+    reactively by Vert.x (Web + reactive Postgres client), deployed as a
+    pool of worker verticle instances sharing one HTTP port.
+  </description>
 
   <dependencies>
     <dependency>
       <groupId>org.springframework.boot</groupId>
-      <artifactId>spring-boot-starter-web</artifactId>
+      <artifactId>spring-boot-starter</artifactId>
     </dependency>
     <dependency>
-      <groupId>org.springframework.boot</groupId>
-      <artifactId>spring-boot-starter-actuator</artifactId>
+      <groupId>io.vertx</groupId>
+      <artifactId>vertx-core</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>io.vertx</groupId>
+      <artifactId>vertx-web</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>io.vertx</groupId>
+      <artifactId>vertx-pg-client</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>com.ongres.scram</groupId>
+      <artifactId>client</artifactId>
+      <version>2.1</version>
     </dependency>
   </dependencies>
 
