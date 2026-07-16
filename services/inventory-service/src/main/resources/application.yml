@@ -1,0 +1,6 @@
+server:
+  port: 3002
+
+spring:
+  application:
+    name: inventory-service

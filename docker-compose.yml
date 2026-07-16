@@ -1,0 +1,126 @@
+#version: "3.8"
+
+# =========================================================================
+# Temporal Saga Orchestration Demo — Spring Boot edition
+# Order Saga: Inventory -> Payment -> Shipping, with automatic compensation
+# =========================================================================
+
+services:
+  # ---------------------------------------------------------------------
+  # Temporal server + dependencies
+  # ---------------------------------------------------------------------
+  postgresql:
+    image: postgres:14-alpine
+    container_name: temporal-postgresql
+    environment:
+      POSTGRES_USER: temporal
+      POSTGRES_PASSWORD: temporal
+    volumes:
+      - temporal-postgres-data:/var/lib/postgresql/data
+    networks: [saga-net]
+
+  temporal:
+    image: temporalio/auto-setup:1.24.2
+    container_name: temporal
+    depends_on: [postgresql]
+    environment:
+      - DB=postgres12
+      - DB_PORT=5432
+      - POSTGRES_USER=temporal
+      - POSTGRES_PWD=temporal
+      - POSTGRES_SEEDS=postgresql
+#      - DYNAMIC_CONFIG_FILE_PATH=config/dynamicconfig/development-sql.yaml
+    ports:
+      - "7233:7233"
+    networks: [saga-net]
+
+  temporal-ui:
+    image: temporalio/ui:2.31.2
+    container_name: temporal-ui
+    depends_on: [temporal]
+    environment:
+      - TEMPORAL_ADDRESS=temporal:7233
+      - TEMPORAL_CORS_ORIGINS=http://localhost:3000
+    ports:
+      - "8080:8080"
+    networks: [saga-net]
+
+  # ---------------------------------------------------------------------
+  # Microservices (each is a saga "participant")
+  # ---------------------------------------------------------------------
+  # NOTE: build context is the project ROOT for every service below, not
+  # the module's own directory. That's because each module's pom.xml has
+  # a <parent> pointing up at ../pom.xml (and ultimately the root
+  # temporal-saga-parent pom), so Maven needs the whole reactor's POMs
+  # available inside the Docker build context to resolve it.
+#  inventory-service:
+#    build:
+#      context: .
+#      dockerfile: services/inventory-service/Dockerfile
+#    container_name: inventory-service
+#    ports:
+#      - "3002:3002"
+#    networks: [saga-net]
+#
+#  payment-service:
+#    build:
+#      context: .
+#      dockerfile: services/payment-service/Dockerfile
+#    container_name: payment-service
+#    ports:
+#      - "3001:3001"
+#    networks: [saga-net]
+#
+#  shipping-service:
+#    build:
+#      context: .
+#      dockerfile: services/shipping-service/Dockerfile
+#    container_name: shipping-service
+#    ports:
+#      - "3003:3003"
+#    networks: [saga-net]
+#
+#  # ---------------------------------------------------------------------
+#  # Temporal worker: runs the OrderSagaWorkflow + activities that call
+#  # into the microservices above. This is the "saga orchestrator".
+#  # ---------------------------------------------------------------------
+#  temporal-worker:
+#    build:
+#      context: .
+#      dockerfile: temporal-worker/Dockerfile
+#    container_name: temporal-worker
+#    depends_on:
+#      - temporal
+#      - inventory-service
+#      - payment-service
+#      - shipping-service
+#    environment:
+#      - TEMPORAL_ADDRESS=temporal:7233
+#      - INVENTORY_SERVICE_URL=http://inventory-service:3002
+#      - PAYMENT_SERVICE_URL=http://payment-service:3001
+#      - SHIPPING_SERVICE_URL=http://shipping-service:3003
+#    networks: [saga-net]
+#
+#  # ---------------------------------------------------------------------
+#  # API gateway: public HTTP entrypoint that starts/queries workflows
+#  # ---------------------------------------------------------------------
+#  api-gateway:
+#    build:
+#      context: .
+#      dockerfile: api-gateway/Dockerfile
+#    container_name: api-gateway
+#    depends_on:
+#      - temporal
+#      - temporal-worker
+#    environment:
+#      - TEMPORAL_ADDRESS=temporal:7233
+#    ports:
+#      - "3000:3000"
+#    networks: [saga-net]
+
+networks:
+  saga-net:
+    driver: bridge
+
+volumes:
+  temporal-postgres-data:

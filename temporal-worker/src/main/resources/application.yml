@@ -1,0 +1,16 @@
+server:
+  port: 8081   # not used for business traffic; this app just runs a Temporal Worker
+
+spring:
+  application:
+    name: temporal-worker
+
+temporal:
+  address: ${TEMPORAL_ADDRESS:127.0.0.1:7233}
+  namespace: default
+  task-queue: order-saga-queue
+
+services:
+  inventory-url: ${INVENTORY_SERVICE_URL:http://localhost:3002}
+  payment-url: ${PAYMENT_SERVICE_URL:http://localhost:3001}
+  shipping-url: ${SHIPPING_SERVICE_URL:http://localhost:3003}

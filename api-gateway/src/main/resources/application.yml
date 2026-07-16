@@ -1,0 +1,11 @@
+server:
+  port: 3000
+
+spring:
+  application:
+    name: api-gateway
+
+temporal:
+  address: ${TEMPORAL_ADDRESS:127.0.0.1:7233}
+  namespace: default
+  task-queue: order-saga-queue
