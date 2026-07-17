@@ -1,239 +1,246 @@
 # Temporal Saga Orchestration Demo — Spring Boot Edition
 
-The same order-processing saga as the Node.js version, rebuilt on
-**Spring Boot 3 + Java 17** using the **Temporal Java SDK**. Instead of a
-hand-rolled compensation stack, this version uses Temporal's built-in
-`io.temporal.workflow.Saga` helper, which is purpose-built for exactly this
-pattern.
+An order-processing saga orchestrated by **Temporal**, built as a Maven
+multi-module Spring Boot project, now with:
 
-## Scenario
+- **Keycloak-secured API gateway**, with Swagger UI wired to Keycloak's
+  token endpoint so you can log in and call the API from one browser tab.
+- **Inventory / Payment / Shipping** rewritten as **Spring Boot + Vert.x**,
+  each backed by its own **Postgres** database, each running **50 Vert.x
+  worker verticle instances** sharing one HTTP port for concurrency.
+- A **circuit breaker** (Resilience4j) around every outbound call the
+  orchestrator makes to those services — a tripped breaker fails the
+  activity exactly like a genuine downstream failure would, which drives
+  the saga's `compensate()` path the same way any other failure does.
+
+## Architecture
 
 ```
-                       ┌────────────────────┐
-   POST /orders  ───▶  │   api-gateway         │  (Spring Boot, starts a workflow)
-                       └─────────┬───────────┘
-                                 │
-                                 ▼
-                       ┌────────────────────┐
-                       │  temporal-worker       │  (Spring Boot, the saga orchestrator)
-                       │  OrderSagaWorkflowImpl │
-                       └─────────┬───────────┘
-              1. reserve         │ 2. charge          3. ship
-                     ▼           ▼           ▼
-         ┌──────────────┐ ┌──────────────┐ ┌──────────────┐
-         │  inventory-   │ │  payment-     │ │  shipping-    │
-         │  service      │ │  service      │ │  service      │
-         │ (Spring Boot) │ │ (Spring Boot) │ │ (Spring Boot) │
-         └──────────────┘ └──────────────┘ └──────────────┘
+        Browser / curl
+             │  Bearer token from Keycloak
+             ▼
+   ┌───────────────────┐        ┌───────────────┐
+   │    api-gateway       │───────▶│   Keycloak      │  (JWT issuer, token endpoint,
+   │  (Spring Boot, secured│        │  saga-realm     │   Swagger UI "Authorize" button)
+   │  by Keycloak JWT)      │        └───────────────┘
+   └─────────┬─────────┘
+             │ starts/queries workflow
+             ▼
+   ┌───────────────────┐
+   │  temporal-worker      │  OrderSagaWorkflow + Saga compensation
+   │  (Spring Boot)         │  each activity call wrapped in a
+   └─────────┬─────────┘  Resilience4j CircuitBreaker
+     1. reserve │ 2. charge │ 3. ship
+        ▼       ▼       ▼
+ ┌───────────┐ ┌───────────┐ ┌───────────┐
+ │ inventory-  │ │ payment-   │ │ shipping-  │   Spring Boot + Vert.x,
+ │ service     │ │ service    │ │ service    │   50 worker verticles each,
+ │ (Vert.x)    │ │ (Vert.x)   │ │ (Vert.x)   │   own Postgres DB each
+ └─────┬─────┘ └─────┬─────┘ └─────┬─────┘
+       ▼             ▼             ▼
+ inventory_db    payment_db    shipping_db      (all on one saga-postgres server)
 ```
 
-## Project layout — Maven multi-module reactor
+## Project layout (Maven multi-module reactor)
 
 ```
 temporal-saga-springboot/
-├── pom.xml                         # ROOT parent POM (packaging=pom)
+├── pom.xml                         # ROOT parent POM — shared versions (Spring Boot BOM,
+│                                    #   Vert.x, Resilience4j, springdoc)
 ├── docker-compose.yml
-├── temporal-worker/                # Child module — the saga orchestrator
-│   ├── pom.xml                     #   <parent> = root pom
+├── keycloak/realm-export.json      # Pre-built realm: client + demo user, auto-imported
+├── postgres-init/init-databases.sql# Creates inventory_db / payment_db / shipping_db
+├── temporal-worker/                # Child of root — the saga orchestrator
 │   └── src/main/java/com/example/saga/
-│       ├── workflow/OrderSagaWorkflow.java        # Workflow interface
-│       ├── workflow/OrderSagaWorkflowImpl.java     # Saga logic + compensation
-│       ├── activities/OrderActivities.java         # Activity interface
-│       ├── activities/OrderActivitiesImpl.java      # RestTemplate calls to services
-│       ├── config/TemporalWorkerConfig.java         # Wires up WorkerFactory as Spring beans
-│       └── model/                                   # PlaceOrderInput, OrderItem, OrderSagaResult
-├── api-gateway/                    # Child module — REST API that starts/queries sagas
-│   ├── pom.xml                     #   <parent> = root pom
+│       ├── workflow/OrderSagaWorkflowImpl.java   # Saga logic (unchanged from before)
+│       ├── activities/OrderActivitiesImpl.java    # Now wraps calls in a CircuitBreaker
+│       └── config/CircuitBreakerConfig.java        # Registers the 3 breakers
+├── api-gateway/                    # Child of root — secured REST entrypoint
 │   └── src/main/java/com/example/gateway/
-│       ├── controller/OrderController.java          # POST /orders, GET /orders/{id}/status|result
-│       ├── config/TemporalClientConfig.java          # WorkflowClient bean
-│       └── workflow/OrderSagaWorkflow.java           # Client-side copy of the workflow interface
-└── services/                       # Child module — AGGREGATOR (packaging=pom)
-    ├── pom.xml                     #   <parent> = root pom, <modules> = the 3 below
-    ├── inventory-service/          #   Grandchild module — POST /reserve, /release
-    │   └── pom.xml                 #     <parent> = services pom
-    ├── payment-service/            #   Grandchild module — POST /charge, /refund
-    │   └── pom.xml                 #     <parent> = services pom
-    └── shipping-service/           #   Grandchild module — POST /ship, /cancel
-        └── pom.xml                 #     <parent> = services pom
+│       ├── security/SecurityConfig.java             # JWT resource-server config
+│       ├── config/OpenApiConfig.java                # Wires Keycloak token endpoint into Swagger UI
+│       └── controller/OrderController.java
+└── services/                       # Child of root — aggregator (packaging=pom)
+    ├── inventory-service/          #   Grandchild — Spring Boot + Vert.x + Postgres
+    ├── payment-service/            #   Grandchild — Spring Boot + Vert.x + Postgres
+    └── shipping-service/           #   Grandchild — Spring Boot + Vert.x + Postgres
 ```
-
-**Parent/child relationships:**
-
-- **`pom.xml` (root)** — `packaging=pom`, no source code. Declares
-  `<modules>` for the whole reactor (`temporal-worker`, `api-gateway`,
-  `services`) and centralizes shared versions via `<dependencyManagement>`
-  (imports the `spring-boot-dependencies` BOM, pins `temporal-sdk`) and
-  `<pluginManagement>` (pins `spring-boot-maven-plugin`).
-- **`services/pom.xml`** — itself `packaging=pom`, a child of the root
-  *and* a parent to the three participant services. This is the "other
-  services module" grouping: `inventory-service`, `payment-service`, and
-  `shipping-service` all declare `<parent>services</parent>`, so they
-  inherit the root's dependency/plugin versions transitively.
-- **`temporal-worker/pom.xml`** and **`api-gateway/pom.xml`** — children
-  of the root pom directly (they're not "just another participant
-  service", so they sit one level up from the `services` grouping).
-
-Because versions are centralized in the root POM's `dependencyManagement`,
-every child module's own `pom.xml` just lists dependencies **without a
-`<version>`** — e.g. `inventory-service/pom.xml` only needs
-`spring-boot-starter-web` and `spring-boot-starter-actuator` by
-groupId/artifactId, and the version comes from the parent chain.
-
-You can build the entire reactor from the root in one shot:
-
-```bash
-mvn -q -B package -DskipTests
-```
-
-or build/test just one module (Maven resolves its parents automatically):
-
-```bash
-mvn -q -B -pl services/inventory-service -am package
-```
-
-In a larger real-world project you'd typically also pull `OrderSagaWorkflow`
-and the model classes out into a shared `saga-api` module (added to the
-root's `<modules>`) instead of `api-gateway` keeping its own copy of the
-workflow interface — left duplicated here to keep each module a
-standalone, copy-pasteable example.
-
-## The saga logic itself
-
-`OrderSagaWorkflowImpl.placeOrder(...)` — this is the whole pattern:
-
-```java
-Saga saga = new Saga(new Saga.Options.Builder().setParallelCompensation(false).build());
-
-try {
-    activities.reserveInventory(orderId, items, failInventory);
-    saga.addCompensation(activities::releaseInventory, orderId);
-
-    String chargeId = activities.processPayment(orderId, amount, failPayment);
-    saga.addCompensation(activities::refundPayment, orderId);
-
-    String trackingId = activities.createShipment(orderId, address, failShipping);
-
-    return OrderSagaResult.completed(orderId, chargeId, trackingId);
-} catch (Exception e) {
-    saga.compensate(); // runs registered compensations in reverse order
-    return OrderSagaResult.compensated(orderId, failedStep);
-}
-```
-
-`Saga` is part of `temporal-sdk` itself (`io.temporal.workflow.Saga`) — you
-don't need to build your own compensation-stack data structure, and it
-supports both sequential (`setParallelCompensation(false)`, used here) and
-parallel compensation.
-
-Each activity method (`reserveInventory`, `processPayment`, etc.) has its
-own `RetryOptions` on the activity stub, so Temporal retries a failing
-step a few times before the workflow gives up and starts compensating —
-same as the Node.js version.
 
 ## Running it
-
-Requires Docker and Docker Compose. First build pulls Maven Central for
-every module, so expect the first `docker compose up --build` to take a
-few minutes.
 
 ```bash
 docker compose up --build
 ```
 
-| Service            | URL                    |
-|---------------------|------------------------|
-| Temporal Web UI     | http://localhost:8080  |
-| API gateway         | http://localhost:3000  |
-| inventory-service   | http://localhost:3002  |
-| payment-service     | http://localhost:3001  |
-| shipping-service    | http://localhost:3003  |
+First build pulls a lot (Maven Central + Keycloak + Postgres images), so
+give it a few minutes. Once everything's up:
 
-Wait for `temporal-worker` to log `[temporal-worker] started, polling task
-queue` before sending requests.
+| Service            | URL                                   |
+|---------------------|----------------------------------------|
+| Temporal Web UI     | http://localhost:8080                  |
+| Keycloak admin      | http://localhost:8081 (admin/admin)    |
+| API gateway         | http://localhost:3000                  |
+| **Swagger UI**       | **http://localhost:3000/swagger-ui.html** |
+| inventory-service   | http://localhost:3002                  |
+| payment-service     | http://localhost:3001                  |
+| shipping-service    | http://localhost:3003                  |
+| saga-postgres        | localhost:5433 (user/pass: saga/saga)  |
 
-### Happy path
+### 1. Get a token and call the API from Swagger UI
+
+Open **http://localhost:3000/swagger-ui.html**, click **Authorize**, pick
+the `password` flow, and log in with:
+
+```
+client_id:     gateway-client
+client_secret: gateway-secret
+username:      demo
+password:      demo123
+```
+
+Swagger UI fetches a real access token from Keycloak's token endpoint
+(`http://localhost:8081/realms/saga-realm/protocol/openid-connect/token`)
+and attaches it to every "Try it out" call automatically — expand
+`POST /orders`, click **Try it out**, and send a request.
+
+### ...or get a token with curl
 
 ```bash
+TOKEN=$(curl -s -X POST \
+  http://localhost:8081/realms/saga-realm/protocol/openid-connect/token \
+  -H "Content-Type: application/x-www-form-urlencoded" \
+  -d "grant_type=password" \
+  -d "client_id=gateway-client" \
+  -d "client_secret=gateway-secret" \
+  -d "username=demo" \
+  -d "password=demo123" | python3 -c "import sys,json; print(json.load(sys.stdin)['access_token'])")
+
 curl -X POST http://localhost:3000/orders \
+  -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{
-    "items": [{"sku": "WIDGET-1", "qty": 2}],
-    "amount": 59.99,
-    "shippingAddress": "42 Wallaby Way, Sydney"
-  }'
+  -d '{"items":[{"sku":"WIDGET-1","qty":2}],"amount":59.99,"shippingAddress":"42 Wallaby Way"}'
 ```
+
+Calling `/orders` **without** a token now returns `401 Unauthorized` —
+only `/health`, `/swagger-ui/**`, and `/v3/api-docs/**` are open.
+
+### 2. Trigger compensation
+
+Same as before — set `failShipping`, `failPayment`, or `failInventory` to
+`true` in the request body, and watch the earlier steps get rolled back
+via `/refund` and `/release` on the other services (now persisted rows
+actually getting deleted from `payment_db`/`inventory_db`, not just an
+in-memory map).
+
+### 3. Trip the circuit breaker
+
+Each downstream call goes through a per-service `CircuitBreaker`
+(sliding window of the last 10 calls, trips at a 50% failure rate once at
+least 5 calls have been observed, stays OPEN for 10s before probing again
+— see `CircuitBreakerConfig.java`). To see it trip, fire several
+`failPayment: true` orders back-to-back:
 
 ```bash
-curl http://localhost:3000/orders/<orderId>/result
+for i in $(seq 1 6); do
+  curl -s -X POST http://localhost:3000/orders \
+    -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+    -d '{"amount": 10, "failPayment": true}' | python3 -m json.tool
+done
 ```
 
-```json
-{
-  "orderId": "order-...",
-  "status": "COMPLETED",
-  "chargeId": "chg_...",
-  "trackingId": "trk_..."
-}
-```
+Watch the `temporal-worker` logs: after enough failures, you'll see
+`processPayment blocked or failed via circuit breaker [OPEN]` instead of
+an actual HTTP call being attempted — the breaker is now short-circuiting
+requests to a service it's decided is unhealthy. The activity still fails
+either way, Temporal still retries per its `RetryOptions`, and once
+retries are exhausted `OrderSagaWorkflowImpl` still calls
+`saga.compensate()` exactly as before — the breaker changes *how fast* a
+struggling service fails, not *what happens* when it does.
 
-### Triggering compensation
+## The three big additions, in more detail
 
-```bash
-curl -X POST http://localhost:3000/orders \
-  -H "Content-Type: application/json" \
-  -d '{
-    "items": [{"sku": "WIDGET-1", "qty": 1}],
-    "amount": 19.99,
-    "shippingAddress": "1 Infinite Loop",
-    "failShipping": true
-  }'
-```
+### Keycloak + Swagger UI token endpoint
 
-```json
-{
-  "orderId": "order-...",
-  "status": "COMPENSATED",
-  "failedStep": "CREATING_SHIPMENT"
-}
-```
+- `SecurityConfig` turns `api-gateway` into an OAuth2 Resource Server:
+  every `/orders/**` request needs a valid Bearer JWT.
+- Signature/expiry validation uses `jwk-set-uri` (not `issuer-uri`) —
+  deliberately, because the gateway container reaches Keycloak as
+  `keycloak:8080` on the Docker network while tokens are issued for
+  callers hitting `localhost:8081`, so the `iss` claim wouldn't match an
+  issuer-uri check. See the comment in `api-gateway/application.yml` for
+  the full reasoning; in production you'd instead configure Keycloak's
+  `KC_HOSTNAME` so internal/external URLs agree and use `issuer-uri`.
+- `OpenApiConfig` registers an OAuth2 `SecurityScheme` whose `password`
+  and `clientCredentials` flows both point at Keycloak's real token
+  endpoint — that's what makes Swagger UI's **Authorize** dialog able to
+  fetch a token itself instead of you needing a separate curl call.
+- `keycloak/realm-export.json` is auto-imported by Keycloak on first boot
+  (`start-dev --import-realm`), so `gateway-client` and the `demo` user
+  exist with no manual setup.
 
-Watch `payment-service` and `inventory-service` logs — `/refund` and
-`/release` get invoked automatically. Flip `failInventory` or
-`failPayment` to `true` instead, to see the saga stop even earlier.
+### Vert.x + Postgres services, 50 workers each
 
-### Polling progress mid-flight
+- Each service module now depends on `vertx-core`, `vertx-web`, and
+  `vertx-pg-client` (versions managed by importing `vertx-stack-depchain`
+  in the root POM), alongside `spring-boot-starter` — Spring Boot just
+  bootstraps the process and binds `application.yml`/env vars
+  (`spring.main.web-application-type: none`, since Vert.x owns the HTTP
+  server, not Spring MVC).
+- The `Application` class (`InventoryServiceApplication`, etc.) builds one
+  shared, non-blocking `PgPool`, runs a `CREATE TABLE IF NOT EXISTS`
+  migration once, then deploys `verticle.instances` (default **50**)
+  instances of the verticle via `vertx.deployVerticle(() -> new
+  InventoryVerticle(pool, port), new DeploymentOptions().setInstances(50))`.
+- Every instance calls `vertx.createHttpServer().listen(port)` on the
+  **same** port — Vert.x automatically round-robins incoming connections
+  across all instances sharing that port, and they all share the one
+  `PgPool` (itself internally pooled, `db.pool-max-size`, default 20
+  connections) for non-blocking database access. That's the "50 workers"
+  each service runs.
+- Data actually persists now: `reservations`, `charges`, and `shipments`
+  are real tables in `inventory_db`/`payment_db`/`shipping_db` on the
+  `saga-postgres` container, created automatically on first boot.
 
-```bash
-curl http://localhost:3000/orders/<orderId>/status
-```
+### Circuit breaker → compensation
 
-### Watching it in the Temporal UI
+- `CircuitBreakerConfig` registers three named `CircuitBreaker`s
+  (`inventory-service`, `payment-service`, `shipping-service`) with a
+  count-based sliding window, 50% failure-rate trip threshold, and a 10s
+  open-state cooldown.
+- `OrderActivitiesImpl` runs each *forward* step (`reserveInventory`,
+  `processPayment`, `createShipment`) through `breaker.executeSupplier(...)`.
+  A downstream failure — or the breaker itself refusing the call while
+  OPEN — both surface as a thrown exception from the activity method.
+- Compensating calls (`releaseInventory`, `refundPayment`,
+  `cancelShipment`) deliberately **skip** the breaker: even if a service
+  looked unhealthy a moment ago, we still want to *attempt* the rollback
+  rather than short-circuit it — Temporal's per-activity retry policy is
+  what provides resilience there instead.
+- No special wiring was needed to make "circuit breaker trips →
+  compensation runs": `OrderSagaWorkflowImpl`'s existing `try { ... }
+  catch (Exception e) { saga.compensate(); }` already treats *any*
+  activity exception the same way, and a breaker-blocked call is just
+  another activity exception from the workflow's point of view.
 
-http://localhost:8080 — find the workflow by `orderId`, inspect the Event
-History to see every activity call, retry, and compensation as a durable,
-auditable record.
+## Differences from the previous version
 
-## Differences from the Node.js version
-
-| | Node.js (`@temporalio/*`) | Spring Boot (`temporal-sdk` Java) |
+| | Before | Now |
 |---|---|---|
-| Compensation | Manual `Array` used as a LIFO stack | Built-in `io.temporal.workflow.Saga` helper |
-| Workflow definition | Plain async function + `proxyActivities` | `@WorkflowInterface`/`@WorkflowMethod` + impl class |
-| Activities | Plain async functions | `@ActivityInterface`/`@ActivityMethod` + impl class, injected as a Spring `@Component` |
-| Worker bootstrap | Small standalone script (`worker.ts`) | Spring `@Configuration` registering a `WorkerFactory` bean, started via `@PostConstruct` |
-| HTTP calls out to services | `axios` | `RestTemplate` |
-
-The workflow *shape* (reserve → charge → ship, compensate in reverse on
-failure) is identical — Temporal's durable-execution guarantees don't
-change based on which SDK you use.
+| API gateway auth | None | Keycloak JWT Bearer, enforced via Spring Security |
+| API docs | None | Swagger UI at `/swagger-ui.html`, OAuth2-aware |
+| inventory/payment/shipping | Plain Spring MVC, in-memory `Map` | Spring Boot + Vert.x, Postgres-backed, 50 worker verticles each |
+| Resilience on outbound calls | Temporal's built-in activity retries only | Retries **+** a circuit breaker per downstream service |
 
 ## Extending this demo
 
-- Add a 4th step (e.g. `notification-service`) — one new activity method,
-  one `saga.addCompensation(...)` call, two lines in the workflow.
-- Swap `RestTemplate` for `WebClient`, gRPC, or a message queue inside the
-  activities — the workflow code doesn't need to change.
-- Add a Signal method to support cancelling an in-flight order.
-- Extract the shared workflow interface + models into their own Maven
-  module (`saga-api`) once you have more than one client of the workflow.
+- Swap the Resource Owner Password flow for Authorization Code + PKCE for
+  a production-realistic login (the password flow is convenient for a
+  demo/Swagger UI but isn't recommended for real user-facing apps).
+- Add per-service circuit breaker metrics to a `/actuator/circuitbreakers`
+  style endpoint, or export them to Prometheus.
+- Point `DB_POOL_MAX_SIZE` / `VERTICLE_INSTANCES` at different values per
+  service based on real load — they're already fully externalized via env
+  vars in `docker-compose.yml`.
+- Extract `OrderSagaWorkflow` + models into a shared `saga-api` module
+  (see previous README note) now that there are even more moving pieces
+  worth keeping in sync.

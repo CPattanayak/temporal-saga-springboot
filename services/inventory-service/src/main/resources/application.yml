@@ -4,3 +4,21 @@ server:
 spring:
   application:
     name: inventory-service
+  main:
+    web-application-type: none   # Vert.x owns the HTTP server, not Spring MVC
+
+# How many Vert.x worker verticle instances to deploy. Each instance runs
+# its own event loop and shares the SAME HTTP port (3002) and the SAME
+# reactive Postgres connection pool — Vert.x automatically load-balances
+# incoming connections round-robin across all instances, so this is
+# effectively 50 concurrent request handlers for this one service.
+verticle:
+  instances: ${VERTICLE_INSTANCES:50}
+
+db:
+  host: ${DB_HOST:localhost}
+  port: ${DB_PORT:5433}
+  name: ${DB_NAME:inventory_db}
+  user: ${DB_USER:saga}
+  password: ${DB_PASSWORD:saga}
+  pool-max-size: ${DB_POOL_MAX_SIZE:20}
