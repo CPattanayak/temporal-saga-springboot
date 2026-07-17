@@ -4,7 +4,28 @@ server:
 spring:
   application:
     name: api-gateway
+  security:
+    oauth2:
+      resourceserver:
+        jwt:
+          issuer-uri: http://localhost:8082/realms/saga-realm
+keycloak:
+  token-uri: http://localhost:8082/realms/saga-realm/protocol/openid-connect/token
+  client-id: gateway-client
+  client-secret: gateway-secret
 
+springdoc:
+  swagger-ui:
+    path: /swagger-ui.html
+    display-request-duration: true
+  api-docs:
+    path: /v3/api-docs
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
 temporal:
   address: ${TEMPORAL_ADDRESS:127.0.0.1:7233}
   namespace: default

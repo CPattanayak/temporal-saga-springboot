@@ -6,6 +6,8 @@ import com.example.gateway.model.PlaceOrderInput;
 import com.example.gateway.model.PlaceOrderRequest;
 import com.example.gateway.workflow.OrderSagaWorkflow;
 
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.security.SecurityRequirement;
 import io.temporal.client.WorkflowClient;
 import io.temporal.client.WorkflowOptions;
 import io.temporal.client.WorkflowStub;
@@ -18,7 +20,7 @@ import java.util.Map;
 import java.util.UUID;
 
 @RestController
-
+@SecurityRequirement(name = "bearerAuth")
 public class OrderController {
 
     private static final String TASK_QUEUE = "order-saga-queue";
@@ -30,7 +32,7 @@ public class OrderController {
     }
 
     @GetMapping("/health")
-//    @Operation(summary = "Health check (unauthenticated)")
+    @Operation(summary = "Health check (unauthenticated)")
     public Map<String, String> health() {
         return Map.of("status", "ok");
     }
@@ -40,7 +42,7 @@ public class OrderController {
      * Body: { items, amount, shippingAddress, failInventory?, failPayment?, failShipping? }
      */
     @PostMapping("/orders")
-//    @Operation(summary = "Start a new order saga", security = @SecurityRequirement(name = "keycloak-oauth2"))
+    @Operation(summary = "Start a new order saga")
     public ResponseEntity<?> placeOrder(@RequestBody PlaceOrderRequest req) {
         String orderId = req.getOrderId() != null ? req.getOrderId() : "order-" + UUID.randomUUID();
 
@@ -73,7 +75,7 @@ public class OrderController {
 
     /** Poll current progress of the saga (via a workflow query). */
     @GetMapping("/orders/{orderId}/status")
-//    @Operation(summary = "Poll saga progress", security = @SecurityRequirement(name = "keycloak-oauth2"))
+    @Operation(summary = "Poll saga progress")
     public ResponseEntity<?> getStatus(@PathVariable String orderId) {
         try {
             OrderSagaWorkflow workflow = workflowClient.newWorkflowStub(OrderSagaWorkflow.class, orderId);
@@ -87,7 +89,7 @@ public class OrderController {
 
     /** Block until the saga finishes and return its final result. */
     @GetMapping("/orders/{orderId}/result")
-//    @Operation(summary = "Wait for and return the saga's final result", security = @SecurityRequirement(name = "keycloak-oauth2"))
+    @Operation(summary = "Wait for and return the saga's final result")
     public ResponseEntity<?> getResult(@PathVariable String orderId) {
         try {
             WorkflowStub untyped = workflowClient.newUntypedWorkflowStub(orderId);
